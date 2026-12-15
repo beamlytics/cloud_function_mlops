@@ -1,65 +1,128 @@
 import os
+import re
 from google.cloud import bigquery
 from google.cloud import storage
 from google.cloud import functions
 from google.cloud.exceptions import NotFound
 
+_BQ_PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{4,61}[a-z0-9]$")
+_BQ_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_BQ_TABLE_REF_RE = re.compile(
+    r"^[a-z0-9][a-z0-9-]{4,61}[a-z0-9]\.[A-Za-z_][A-Za-z0-9_]{0,127}\.[A-Za-z0-9_-]{1,128}$"
+)
+_GCS_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$")
+
+bq_client = None
+storage_client = None
+functions_client = None
 
 
-bq_client = bigquery.Client()
+def _get_bq_client():
+    global bq_client
+    if bq_client is None:
+        bq_client = bigquery.Client()
+    return bq_client
 
-storage_client = storage.Client()
 
-functions_client = functions.CloudFunctionsServiceClient()
+def _validate_identifier(value, pattern, field_name):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError(f"Invalid {field_name}: {value!r}")
+    return value
 
-def new_count(table_id,count_id,stream_data):
 
-    table = bq_client.get_table(table_id)
-    
-    query_1= f"""
+def validate_bq_project_id(project_id):
+    return _validate_identifier(project_id, _BQ_PROJECT_RE, "project_id")
+
+
+def validate_bq_identifier(value, field_name):
+    return _validate_identifier(value, _BQ_IDENT_RE, field_name)
+
+
+def validate_bq_table_ref(table_ref, field_name):
+    return _validate_identifier(table_ref, _BQ_TABLE_REF_RE, field_name)
+
+
+def validate_gcs_bucket_name(bucket_name):
+    _validate_identifier(bucket_name, _GCS_BUCKET_RE, "bucket_name")
+    if ".." in bucket_name:
+        raise ValueError(f"Invalid bucket_name: {bucket_name!r}")
+    return bucket_name
+
+
+def new_count(table_id, count_id, stream_data, client=None):
+    validate_bq_table_ref(table_id, "table_id")
+    validate_bq_table_ref(count_id, "count_id")
+    if not isinstance(stream_data, str) or not stream_data:
+        raise ValueError("Invalid stream_data")
+
+    bq = client or _get_bq_client()
+    table = bq.get_table(table_id)
+
+    query_1 = f"""
     SELECT row_count
     FROM `{count_id}`
-    WHERE table_name = '{stream_data}'
+    WHERE table_name = @stream_data
     """
-    query_job = bq_client.query(query_1)
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("stream_data", "STRING", stream_data)
+        ]
+    )
+    query_job = bq.query(query_1, job_config=job_config)
     # Get the result
     result = query_job.result()
     row_count = None
     for row in result:
         row_count = row.row_count
+    if row_count is None or row_count <= 0:
+        raise ValueError(f"No valid previous row_count found for {stream_data!r}")
     # Get the total number of rows in the table
     current_rows = table.num_rows
     prev_no_rows = row_count
     new_row_added = current_rows - prev_no_rows
-    new_data_percentage = (new_row_added/ prev_no_rows) * 100
-    #new_data_percentage = 12
-    print("New_data_Percentage",new_data_percentage)
+    new_data_percentage = (new_row_added / prev_no_rows) * 100
+    print("New_data_Percentage", new_data_percentage)
 
     return new_data_percentage
 
 
-
 def export_model_to_gcs(client, project_id, dataset_id, model_id, bucket_name):
+    validate_bq_project_id(project_id)
+    validate_bq_identifier(dataset_id, "dataset_id")
+    validate_bq_identifier(model_id, "model_id")
+    validate_gcs_bucket_name(bucket_name)
+
     destination_uri = f"gs://{bucket_name}/{model_id}/"
     query = f"""
     EXPORT MODEL `{project_id}.{dataset_id}.{model_id}`
-    OPTIONS(uri='{destination_uri}');
+    OPTIONS(uri=@destination_uri);
     """
-    query_job = client.query(query)
-    result  = query_job.result()  # Wait for the job to complete
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("destination_uri", "STRING", destination_uri)
+        ]
+    )
+    query_job = client.query(query, job_config=job_config)
+    result = query_job.result()  # Wait for the job to complete
     print(f"Model `{model_id}` exported to `{destination_uri}` successfully.")
     return result
 
 
 def retrain_model(client, project_id, dataset_id, model_id, table_id, count_id, stream_data, threshold):
-    new_data_percentage = new_count(table_id, count_id, stream_data)
+    validate_bq_project_id(project_id)
+    validate_bq_identifier(dataset_id, "dataset_id")
+    validate_bq_identifier(model_id, "model_id")
+    validate_bq_table_ref(table_id, "table_id")
+    validate_bq_table_ref(count_id, "count_id")
+
+    new_data_percentage = new_count(table_id, count_id, stream_data, client=client)
     if new_data_percentage > threshold:
         try:
             # Step 5: Create the Churn Prediction Model
             create_model_query = f"""
             CREATE OR REPLACE MODEL `{project_id}.{dataset_id}.{model_id}`
             OPTIONS(
-                model_type='logistic_reg', 
+                model_type='logistic_reg',
                 input_label_cols=['churn_label']
             ) AS
             SELECT
@@ -100,92 +163,65 @@ def retrain_model(client, project_id, dataset_id, model_id, table_id, count_id, 
             print(f"Error retraining model {model_id}: {e}")
 
 
-
-
-
 def automate_model_training(request):
-    bq_client = bigquery.Client()
-    request_json = request.get_json(silent=True)
-    if request_json and 'project_id' in request_json:
-        project_id = request_json['project_id']
-    else: 
-        project_id = "retail-pipeline-beamlytics1"
-    if request_json and 'dataset_id' in request_json:
-        dataset_id = request_json['dataset_id']
-    else: 
-        dataset_id = "Retail_Store1"
-    if request_json and 'model_id' in request_json:
-        model_id =  request_json['model_id']
-    else: 
-        model_id = "customer_churn_model"
-    if request_json and 'bucket_name' in request_json:
-        bucket_name = request_json['bucket_name']
-    else: 
-        bucket_name = "automation_bucket4"
+    request_json = request.get_json(silent=True) or {}
+    project_id = request_json.get('project_id', "retail-pipeline-beamlytics1")
+    dataset_id = request_json.get('dataset_id', "Retail_Store1")
+    model_id = request_json.get('model_id', "customer_churn_model")
+    bucket_name = request_json.get('bucket_name', "automation_bucket4")
+    count_id = request_json.get('count_id', "retail-pipeline-beamlytics.Retail_Store.row_count")
+    table_id = request_json.get('table_id', "retail-pipeline-beamlytics.Retail_Store.clean_clickstream_data")
+    stream_data = request_json.get('stream_data', "clean_clickstream_data")
+    threshold = request_json.get('threshold', 10)
 
-    if request_json and 'function_name' in request_json:
-        function_name = request_json['function_name']
-    else:
-        function_name = "Customer_Churn_Automation_Model"
-    
-    if request_json and 'location' in request_json:
-        location = request_json['location']
-    else:
-        location = "us-east1"
-  
-    if request_json and 'count_id' in request_json:
-        count_id = request_json['count_id']
-    else:
-        count_id = "retail-pipeline-beamlytics.Retail_Store.row_count"
-  
-    if request_json and 'table_id' in request_json:
-        table_id = request_json['table_id']
-    else:
-        table_id = "retail-pipeline-beamlytics.Retail_Store.clean_clickstream_data"
-   
-    if request_json and 'stream_data' in request_json:
-        stream_data = request_json['stream_data']
-    else:
-        stream_data = "clean_clickstream_data"
+    try:
+        validate_bq_project_id(project_id)
+        validate_bq_identifier(dataset_id, "dataset_id")
+        validate_bq_identifier(model_id, "model_id")
+        validate_gcs_bucket_name(bucket_name)
+        validate_bq_table_ref(count_id, "count_id")
+        validate_bq_table_ref(table_id, "table_id")
+        if not isinstance(threshold, (int, float)):
+            raise ValueError("Invalid threshold")
+    except ValueError as exc:
+        return ({"error": str(exc)}, 400)
 
-    if request_json and 'threshold' in request_json:
-        threshold = request_json['threshold']
-    else:
-        threshold = 10
-
-            
+    client = bigquery.Client()
 
     # Retrain the model
-    retrain_model(bq_client, project_id, dataset_id, model_id,table_id,count_id,stream_data,threshold)
+    retrain_model(client, project_id, dataset_id, model_id, table_id, count_id, stream_data, threshold)
 
     # Export the trained model to Cloud Storage
-    return (export_model_to_gcs(bq_client, project_id, dataset_id, model_id, bucket_name))
-
-    # Update the Cloud Function with the new model
-    #model_path = f"gs://{bucket_name}/{model_id}/"
-    #update_cloud_function(project_id, "us-east1", function_name, model_path)
+    return export_model_to_gcs(client, project_id, dataset_id, model_id, bucket_name)
 
 
 def predict(request):
-    # Set up BigQuery client
-    client = bigquery.Client()
-
     # Get the input data from the request
     request_json = request.get_json(silent=True)
 
 
     if request_json and 'project_id' in request_json:
         project_id = request_json['project_id']
-    else: 
+    else:
         project_id = "retail-pipeline-beamlytics1"
     if request_json and 'dataset_id' in request_json:
         dataset_id = request_json['dataset_id']
-    else: 
+    else:
         dataset_id = "Retail_Store1"
     if request_json and 'model_id' in request_json:
-        model_id =  request_json['model_id']
-    else: 
+        model_id = request_json['model_id']
+    else:
         model_id = "customer_churn_model"
+
+    try:
+        validate_bq_project_id(project_id)
+        validate_bq_identifier(dataset_id, "dataset_id")
+        validate_bq_identifier(model_id, "model_id")
+    except ValueError as exc:
+        return ({"error": str(exc)}, 400)
+
+    # Set up BigQuery client
+    client = bigquery.Client()
     
     if request_json and 'user_id' in request_json:
         user_id = request_json['user_id']
